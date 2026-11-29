@@ -7,6 +7,15 @@ const attemptSchema = new mongoose.Schema({
   startedAt: { type: Date, required: true },
   expiresAt: { type: Date, required: true },
   submittedAt: { type: Date },
+  sectionsSnapshot: [{
+    key: String,
+    title: String,
+    durationMinutes: Number,
+    subjects: [String]
+  }],
+  activeSectionIndex: { type: Number, default: 0 },
+  sectionStartedAt: Date,
+  sectionEndsAt: Date,
   questionSnapshot: [{
     questionId: mongoose.Schema.Types.ObjectId,
     subject: String,
