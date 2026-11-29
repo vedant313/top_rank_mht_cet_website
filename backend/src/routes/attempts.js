@@ -5,10 +5,17 @@ const { requireAuth } = require("../middleware/auth");
 const router = express.Router();
 
 function clientAttempt(attempt) {
+  const current = attempt.sectionsSnapshot[attempt.activeSectionIndex] || null;
+  const currentQuestions = attempt.questionSnapshot.filter(q => !current || q.sectionKey === current.key);
   return {
     id: attempt.id, examId: attempt.exam, status: attempt.status,
     startedAt: attempt.startedAt, expiresAt: attempt.expiresAt, submittedAt: attempt.submittedAt,
-    questions: attempt.questionSnapshot.map(q => ({
+    sections: attempt.sectionsSnapshot,
+    activeSectionIndex: attempt.activeSectionIndex,
+    activeSection: current,
+    sectionStartedAt: attempt.sectionStartedAt,
+    sectionEndsAt: attempt.sectionEndsAt,
+    questions: currentQuestions.map(q => ({
       id: q.questionId.toString(), subject: q.subject, chapter: q.chapter,
       sectionKey: q.sectionKey, questionText: q.questionText, options: q.options,
       marks: q.marks, negativeMarks: q.negativeMarks
@@ -53,20 +60,61 @@ async function finalize(attempt, status = "submitted") {
   return attempt;
 }
 
+// Advance expired groups using server time. A student cannot reopen a completed group.
+async function advanceSections(attempt) {
+  if (attempt.status !== "in_progress") return attempt;
+  const now = Date.now();
+  if (now >= attempt.expiresAt.getTime()) return finalize(attempt, "expired");
+
+  while (attempt.activeSectionIndex < attempt.sectionsSnapshot.length - 1 &&
+         attempt.sectionEndsAt && now >= attempt.sectionEndsAt.getTime()) {
+    const nextIndex = attempt.activeSectionIndex + 1;
+    const nextSection = attempt.sectionsSnapshot[nextIndex];
+    const nextStart = new Date(attempt.sectionEndsAt);
+    attempt.activeSectionIndex = nextIndex;
+    attempt.sectionStartedAt = nextStart;
+    attempt.sectionEndsAt = new Date(nextStart.getTime() + nextSection.durationMinutes * 60000);
+    await attempt.save();
+  }
+
+  if (attempt.sectionEndsAt && now >= attempt.sectionEndsAt.getTime()) {
+    return finalize(attempt, "expired");
+  }
+  return attempt;
+}
+
 router.post("/start/:examId", requireAuth, async (req, res, next) => {
   try {
     const exam = await Exam.findOne({ _id: req.params.examId, isPublished: true }).select("+questions.correctOptionId");
     if (!exam) return res.status(404).json({ message: "Test not found." });
     if (!exam.questions.length) return res.status(400).json({ message: "This test has no questions yet." });
+
+    const sections = exam.sections.length ? exam.sections.map(s => ({
+      key: s.key, title: s.title, durationMinutes: s.durationMinutes, subjects: s.subjects
+    })) : [{ key: "main", title: "Main test", durationMinutes: exam.durationMinutes, subjects: exam.subjects }];
+    if (sections.some(s => !s.durationMinutes || s.durationMinutes < 1)) {
+      return res.status(400).json({ message: "Every exam section must have a valid duration." });
+    }
+    const sectionTotal = sections.reduce((sum, s) => sum + s.durationMinutes, 0);
+    if (sectionTotal !== exam.durationMinutes) {
+      return res.status(400).json({ message: "Section durations must add up to the total exam duration." });
+    }
+    if (exam.questions.some(q => !sections.some(s => s.key === q.sectionKey))) {
+      return res.status(400).json({ message: "Every question must belong to a configured section." });
+    }
+
     const startedAt = new Date();
-    const expiresAt = new Date(startedAt.getTime() + exam.durationMinutes * 60 * 1000);
+    const sectionEndsAt = new Date(startedAt.getTime() + sections[0].durationMinutes * 60000);
+    const expiresAt = new Date(startedAt.getTime() + sectionTotal * 60000);
     const questionSnapshot = exam.questions.map(q => ({
       questionId: q._id, subject: q.subject, chapter: q.chapter, sectionKey: q.sectionKey,
       questionText: q.questionText, options: q.options, correctOptionId: q.correctOptionId,
       explanation: q.explanation, marks: q.marks, negativeMarks: q.negativeMarks
     }));
     const attempt = await Attempt.create({
-      exam: exam._id, student: req.user._id, startedAt, expiresAt, questionSnapshot
+      exam: exam._id, student: req.user._id, startedAt, expiresAt,
+      sectionsSnapshot: sections, activeSectionIndex: 0,
+      sectionStartedAt: startedAt, sectionEndsAt, questionSnapshot
     });
     res.status(201).json({ attempt: clientAttempt(attempt), serverTime: new Date() });
   } catch (err) { next(err); }
@@ -76,9 +124,7 @@ router.get("/:id", requireAuth, async (req, res, next) => {
   try {
     let attempt = await Attempt.findOne({ _id: req.params.id, student: req.user._id });
     if (!attempt) return res.status(404).json({ message: "Attempt not found." });
-    if (attempt.status === "in_progress" && Date.now() >= attempt.expiresAt.getTime()) {
-      attempt = await finalize(attempt, "expired");
-    }
+    attempt = await advanceSections(attempt);
     res.json({ attempt: clientAttempt(attempt), serverTime: new Date() });
   } catch (err) { next(err); }
 });
@@ -89,19 +135,19 @@ router.put("/:id/answer", requireAuth, async (req, res, next) => {
     if (typeof questionId !== "string" || typeof optionId !== "string") {
       return res.status(400).json({ message: "questionId and optionId are required." });
     }
-    const attempt = await Attempt.findOne({ _id: req.params.id, student: req.user._id });
+    let attempt = await Attempt.findOne({ _id: req.params.id, student: req.user._id });
     if (!attempt) return res.status(404).json({ message: "Attempt not found." });
-    if (attempt.status !== "in_progress" || Date.now() >= attempt.expiresAt.getTime()) {
-      if (attempt.status === "in_progress") await finalize(attempt, "expired");
-      return res.status(409).json({ message: "This test is no longer active." });
-    }
+    attempt = await advanceSections(attempt);
+    if (attempt.status !== "in_progress") return res.status(409).json({ message: "This test is no longer active." });
+
     const question = attempt.questionSnapshot.find(q => q.questionId.toString() === questionId);
-    if (!question || !question.options.some(o => o.id === optionId)) {
-      return res.status(400).json({ message: "Invalid question or option." });
+    const activeKey = attempt.sectionsSnapshot[attempt.activeSectionIndex]?.key;
+    if (!question || question.sectionKey !== activeKey || !question.options.some(o => o.id === optionId)) {
+      return res.status(400).json({ message: "This question is not available in the active section." });
     }
     attempt.answers.set(questionId, optionId);
     await attempt.save();
-    res.json({ saved: true, serverTime: new Date() });
+    res.json({ saved: true, serverTime: new Date(), sectionEndsAt: attempt.sectionEndsAt });
   } catch (err) { next(err); }
 });
 
@@ -111,13 +157,10 @@ router.post("/:id/violation", requireAuth, async (req, res, next) => {
     if (!["tab_hidden", "window_blur", "fullscreen_exit"].includes(type)) {
       return res.status(400).json({ message: "Unsupported event type." });
     }
-    const attempt = await Attempt.findOne({ _id: req.params.id, student: req.user._id });
+    let attempt = await Attempt.findOne({ _id: req.params.id, student: req.user._id });
     if (!attempt) return res.status(404).json({ message: "Attempt not found." });
+    attempt = await advanceSections(attempt);
     if (attempt.status !== "in_progress") return res.status(409).json({ message: "This test is no longer active." });
-    if (Date.now() >= attempt.expiresAt.getTime()) {
-      await finalize(attempt, "expired");
-      return res.status(409).json({ message: "Test time has ended." });
-    }
     if (attempt.violations.length < 200) {
       attempt.violations.push({ type, at: new Date() });
       await attempt.save();
@@ -130,9 +173,8 @@ router.post("/:id/submit", requireAuth, async (req, res, next) => {
   try {
     let attempt = await Attempt.findOne({ _id: req.params.id, student: req.user._id });
     if (!attempt) return res.status(404).json({ message: "Attempt not found." });
-    if (attempt.status === "in_progress") {
-      attempt = await finalize(attempt, Date.now() >= attempt.expiresAt.getTime() ? "expired" : "submitted");
-    }
+    attempt = await advanceSections(attempt);
+    if (attempt.status === "in_progress") attempt = await finalize(attempt, "submitted");
     res.json({ attempt: clientAttempt(attempt) });
   } catch (err) { next(err); }
 });
